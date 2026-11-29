@@ -1,0 +1,613 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Globals:
+  Function:
+    MemorySize: 128
+    Architectures:
+      - arm64
+    Handler: bootstrap
+    Runtime: provided.al2
+    Timeout: 5
+    Tracing: Active
+
+Parameters:
+  SlackToken:
+    Type: String
+    Description: Slack Token for notifications
+    Default: ''
+    NoEcho: true
+  SlackChannelID:
+    Type: String
+    Description: Slack Channel ID for notifications
+    Default: ''
+  LinkTableName:
+    Type: String
+    Description: Name of the DynamoDB table for storing links
+    Default: link-table-db
+  StatsTableName:
+    Type: String
+    Description: Name of the DynamoDB table for storing stats
+    Default: stats-table-db
+  EnableElastiCache:
+    Type: String
+    Description: Enable ElastiCache for Redis caching
+    Default: 'false'
+    AllowedValues:
+      - 'true'
+      - 'false'
+  ElastiCacheNodeType:
+    Type: String
+    Description: ElastiCache node type
+    Default: cache.t3.micro
+  Environment:
+    Type: String
+    Description: Environment name (dev, staging, prod)
+    Default: dev
+    AllowedValues:
+      - dev
+      - staging
+      - prod
+
+Conditions:
+  EnableCache: !Equals [!Ref EnableElastiCache, 'true']
+
+Resources:
+  # VPC Configuration
+  VPC:
+    Type: AWS::EC2::VPC
+    Condition: EnableCache
+    Properties:
+      CidrBlock: 10.0.0.0/16
+      EnableDnsHostnames: true
+      EnableDnsSupport: true
+      Tags:
+        - Key: Name
+          Value: !Sub ${AWS::StackName}-VPC
+
+  PrivateSubnet1:
+    Type: AWS::EC2::Subnet
+    Condition: EnableCache
+    Properties:
+      VpcId: !Ref VPC
+      CidrBlock: 10.0.1.0/24
+      AvailabilityZone: !Select [0, !GetAZs '']
+      Tags:
+        - Key: Name
+          Value: !Sub ${AWS::StackName}-PrivateSubnet1
+
+  PrivateSubnet2:
+    Type: AWS::EC2::Subnet
+    Condition: EnableCache
+    Properties:
+      VpcId: !Ref VPC
+      CidrBlock: 10.0.2.0/24
+      AvailabilityZone: !Select [1, !GetAZs '']
+      Tags:
+        - Key: Name
+          Value: !Sub ${AWS::StackName}-PrivateSubnet2
+
+  LambdaSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Condition: EnableCache
+    Properties:
+      GroupDescription: Security group for Lambda functions
+      VpcId: !Ref VPC
+      SecurityGroupEgress:
+        - IpProtocol: -1
+          CidrIp: 0.0.0.0/0
+
+  RedisSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Condition: EnableCache
+    Properties:
+      GroupDescription: Security group for Redis
+      VpcId: !Ref VPC
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 6379
+          ToPort: 6379
+          SourceSecurityGroupId: !Ref LambdaSecurityGroup
+
+  RedisSubnetGroup:
+    Type: AWS::ElastiCache::SubnetGroup
+    Condition: EnableCache
+    Properties:
+      Description: Subnet group for Redis
+      SubnetIds:
+        - !Ref PrivateSubnet1
+        - !Ref PrivateSubnet2
+
+  RedisCluster:
+    Type: AWS::ElastiCache::CacheCluster
+    Condition: EnableCache
+    Properties:
+      CacheNodeType: !Ref ElastiCacheNodeType
+      Engine: redis
+      NumCacheNodes: 1
+      VpcSecurityGroupIds:
+        - !Ref RedisSecurityGroup
+      CacheSubnetGroupName: !Ref RedisSubnetGroup
+      Tags:
+        - Key: Name
+          Value: !Sub ${AWS::StackName}-Redis
+
+  # CloudWatch Alarms
+  HighErrorRateAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub ${AWS::StackName}-HighErrorRate
+      AlarmDescription: Alert when Lambda error rate is high
+      MetricName: Errors
+      Namespace: AWS/Lambda
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 10
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+
+  DynamoDBThrottleAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub ${AWS::StackName}-DynamoDBThrottle
+      AlarmDescription: Alert when DynamoDB is being throttled
+      MetricName: UserErrors
+      Namespace: AWS/DynamoDB
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 5
+      ComparisonOperator: GreaterThanThreshold
+
+  # Separate roles for different Lambda functions (least privilege)
+  RedirectFunctionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: [lambda.amazonaws.com]
+            Action: ['sts:AssumeRole']
+      ManagedPolicyArns:
+        - !If
+          - EnableCache
+          - arn:aws:iam::aws:policy/service-role/AWSLambdaVPCAccessExecutionRole
+          - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: RedirectFunctionPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - dynamodb:GetItem
+                  - dynamodb:PutItem
+                Resource:
+                  - !Sub arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${LinkTableName}
+                  - !Sub arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${StatsTableName}
+              - Effect: Allow
+                Action:
+                  - xray:PutTraceSegments
+                  - xray:PutTelemetryRecords
+                Resource: '*'
+
+  StatsFunctionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: [lambda.amazonaws.com]
+            Action: ['sts:AssumeRole']
+      ManagedPolicyArns:
+        - !If
+          - EnableCache
+          - arn:aws:iam::aws:policy/service-role/AWSLambdaVPCAccessExecutionRole
+          - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: StatsFunctionPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - dynamodb:Scan
+                  - dynamodb:Query
+                Resource:
+                  - !Sub arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${LinkTableName}
+                  - !Sub arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${StatsTableName}
+              - Effect: Allow
+                Action:
+                  - xray:PutTraceSegments
+                  - xray:PutTelemetryRecords
+                Resource: '*'
+
+  DeleteFunctionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: [lambda.amazonaws.com]
+            Action: ['sts:AssumeRole']
+      ManagedPolicyArns:
+        - !If
+          - EnableCache
+          - arn:aws:iam::aws:policy/service-role/AWSLambdaVPCAccessExecutionRole
+          - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: DeleteFunctionPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - dynamodb:DeleteItem
+                Resource:
+                  - !Sub arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${LinkTableName}
+                  - !Sub arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${StatsTableName}
+              - Effect: Allow
+                Action:
+                  - xray:PutTraceSegments
+                  - xray:PutTelemetryRecords
+                Resource: '*'
+
+  LambdaExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: [lambda.amazonaws.com]
+            Action: ['sts:AssumeRole']
+      ManagedPolicyArns:
+        - !If
+          - EnableCache
+          - arn:aws:iam::aws:policy/service-role/AWSLambdaVPCAccessExecutionRole
+          - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: LambdaExecutionPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - dynamodb:GetItem
+                  - dynamodb:PutItem
+                  - dynamodb:UpdateItem
+                  - dynamodb:DeleteItem
+                  - dynamodb:Query
+                  - dynamodb:Scan
+                Resource:
+                  - !Sub arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${LinkTableName}
+                  - !Sub arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${StatsTableName}
+              - Effect: Allow
+                Action:
+                  - xray:PutTraceSegments
+                  - xray:PutTelemetryRecords
+                Resource: '*'
+
+  NotificationFunctionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: [lambda.amazonaws.com]
+            Action: ['sts:AssumeRole']
+      Policies:
+        - PolicyName: NotificationFunctionPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogGroup
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: 'arn:aws:logs:*:*:*'
+              - Effect: Allow
+                Action:
+                  - sqs:ReceiveMessage
+                  - sqs:DeleteMessage
+                  - sqs:GetQueueAttributes
+                Resource: !GetAtt NotificationQueue.Arn
+
+  GenerateLinkFunctionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: [lambda.amazonaws.com]
+            Action: ['sts:AssumeRole']
+      Policies:
+        - PolicyName: GenerateLinkFunctionPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogGroup
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: 'arn:aws:logs:*:*:*'
+              - Effect: Allow
+                Action:
+                  - dynamodb:GetItem
+                  - dynamodb:PutItem
+                  - dynamodb:UpdateItem
+                  - dynamodb:DeleteItem
+                  - dynamodb:Query
+                  - dynamodb:Scan
+                Resource:
+                  - !Sub arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${LinkTableName}
+                  - !Sub arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${StatsTableName}
+              - Effect: Allow
+                Action:
+                  - sqs:SendMessage
+                Resource: !GetAtt NotificationQueue.Arn
+
+  NotificationQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: NotificationQueue
+
+  GenerateLinkFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: internal/adapters/functions/generate/
+      Role: !GetAtt GenerateLinkFunctionRole.Arn
+      Handler: main
+      VpcConfig:
+        !If
+          - EnableCache
+          - SecurityGroupIds:
+              - !Ref LambdaSecurityGroup
+            SubnetIds:
+              - !Ref PrivateSubnet1
+              - !Ref PrivateSubnet2
+          - !Ref AWS::NoValue
+      Environment:
+        Variables:
+          LinkTableName: !Ref LinkTableName
+          StatsTableName: !Ref StatsTableName
+          QueueUrl: !GetAtt NotificationQueue.QueueUrl
+          RedisAddress: !If
+            - EnableCache
+            - !Sub '${RedisCluster.RedisEndpoint.Address}:${RedisCluster.RedisEndpoint.Port}'
+            - 'localhost:6379'
+          RedisPassword: ''
+          RedisDB: '0'
+      Events:
+        Api:
+          Type: HttpApi
+          Properties:
+            Path: /generate
+            Method: PUT
+
+  RedirectLinkFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: internal/adapters/functions/redirect/
+      Role: !GetAtt RedirectFunctionRole.Arn
+      Events:
+        Api:
+          Type: HttpApi
+          Properties:
+            Path: /t/{id}
+            Method: GET
+      VpcConfig:
+        !If
+          - EnableCache
+          - SecurityGroupIds:
+              - !Ref LambdaSecurityGroup
+            SubnetIds:
+              - !Ref PrivateSubnet1
+              - !Ref PrivateSubnet2
+          - !Ref AWS::NoValue
+      Environment:
+        Variables:
+          LinkTableName: !Ref LinkTableName
+          StatsTableName: !Ref StatsTableName
+          RedisAddress: !If
+            - EnableCache
+            - !Sub '${RedisCluster.RedisEndpoint.Address}:${RedisCluster.RedisEndpoint.Port}'
+            - 'localhost:6379'
+          RedisPassword: ''
+          RedisDB: '0'
+
+  StatsLinkFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: internal/adapters/functions/stats/
+      Role: !GetAtt StatsFunctionRole.Arn
+      Events:
+        Api:
+          Type: HttpApi
+          Properties:
+            Path: /stats
+            Method: GET
+      VpcConfig:
+        !If
+          - EnableCache
+          - SecurityGroupIds:
+              - !Ref LambdaSecurityGroup
+            SubnetIds:
+              - !Ref PrivateSubnet1
+              - !Ref PrivateSubnet2
+          - !Ref AWS::NoValue
+      Environment:
+        Variables:
+          LinkTableName: !Ref LinkTableName
+          StatsTableName: !Ref StatsTableName
+          RedisAddress: !If
+            - EnableCache
+            - !Sub '${RedisCluster.RedisEndpoint.Address}:${RedisCluster.RedisEndpoint.Port}'
+            - 'localhost:6379'
+          RedisPassword: ''
+          RedisDB: '0'
+
+  NotificationLinkFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: internal/adapters/functions/notification/
+      Role: !GetAtt NotificationFunctionRole.Arn
+      Events:
+        Api:
+          Type: HttpApi
+          Properties:
+            Path: /notification
+            Method: POST
+        SQSEvent:
+          Type: SQS
+          Properties:
+            Queue: !GetAtt NotificationQueue.Arn
+            BatchSize: 10
+      Environment:
+        Variables:
+          SlackToken: !Ref SlackToken
+          SlackChannelID: !Ref SlackChannelID
+
+  DeleteLinkFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: internal/adapters/functions/delete/
+      Role: !GetAtt DeleteFunctionRole.Arn
+      Events:
+        Api:
+          Type: HttpApi
+          Properties:
+            Path: /delete/{id}
+            Method: DELETE
+      VpcConfig:
+        !If
+          - EnableCache
+          - SecurityGroupIds:
+              - !Ref LambdaSecurityGroup
+            SubnetIds:
+              - !Ref PrivateSubnet1
+              - !Ref PrivateSubnet2
+          - !Ref AWS::NoValue
+      Environment:
+        Variables:
+          LinkTableName: !Ref LinkTableName
+          StatsTableName: !Ref StatsTableName
+          RedisAddress: !If
+            - EnableCache
+            - !Sub '${RedisCluster.RedisEndpoint.Address}:${RedisCluster.RedisEndpoint.Port}'
+            - 'localhost:6379'
+          RedisPassword: ''
+          RedisDB: '0'
+
+  LinkTableDB:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Ref LinkTableName
+      AttributeDefinitions:
+        - AttributeName: id
+          AttributeType: S
+      BillingMode: PAY_PER_REQUEST
+      KeySchema:
+        - AttributeName: id
+          KeyType: HASH
+
+  StatsTableDB:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Ref StatsTableName
+      AttributeDefinitions:
+        - AttributeName: id
+          AttributeType: S
+      BillingMode: PAY_PER_REQUEST
+      KeySchema:
+        - AttributeName: id
+          KeyType: HASH
+
+  ServerlessHttpApi:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      CorsConfiguration:
+        AllowMethods:
+          - GET
+          - POST
+        AllowOrigins:
+          - !Sub https://${CloudFrontDistributionDomainName}/*
+
+  CloudFrontDistribution:
+    Type: AWS::CloudFront::Distribution
+    Properties:
+      DistributionConfig:
+        Enabled: true
+        Comment: !Sub '${AWS::StackName} API Gateway CloudFront Distribution'
+        DefaultCacheBehavior:
+          TargetOriginId: 'ApiGatewayOrigin'
+          ViewerProtocolPolicy: 'redirect-to-https'
+          AllowedMethods:
+            - GET
+            - HEAD
+            - OPTIONS
+            - PUT
+            - POST
+            - PATCH
+            - DELETE
+          CachedMethods:
+            - GET
+            - HEAD
+            - OPTIONS
+          ForwardedValues:
+            QueryString: true
+            Headers:
+              - Origin
+        Origins:
+          - Id: 'ApiGatewayOrigin'
+            DomainName: !Sub '${ServerlessHttpApi}.execute-api.${AWS::Region}.amazonaws.com'
+            CustomOriginConfig:
+              HTTPPort: 80
+              HTTPSPort: 443
+              OriginProtocolPolicy: 'https-only'
+
+Outputs:
+  ApiUrl:
+    Description: API Gateway endpoint URL
+    Value: !Sub https://${ServerlessHttpApi}.execute-api.${AWS::Region}.amazonaws.com/
+
+  CloudFrontDistributionDomainName:
+    Description: 'CloudFront Distribution Domain Name'
+    Value: !GetAtt CloudFrontDistribution.DomainName
+
+  RedisEndpoint:
+    Description: Redis cluster endpoint
+    Value: !If
+      - EnableCache
+      - !Sub '${RedisCluster.RedisEndpoint.Address}:${RedisCluster.RedisEndpoint.Port}'
+      - 'ElastiCache not enabled'
+    Condition: EnableCache
+
+  LinkTableName:
+    Description: DynamoDB table name for links
+    Value: !Ref LinkTableName
+
+  StatsTableName:
+    Description: DynamoDB table name for stats
+    Value: !Ref StatsTableName
+
+  NotificationQueueUrl:
+    Description: SQS Queue URL for notifications
+    Value: !Ref NotificationQueue
+
+  Environment:
+    Description: Deployment environment
+    Value: !Ref Environment
